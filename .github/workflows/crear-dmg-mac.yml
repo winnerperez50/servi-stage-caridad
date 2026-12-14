@@ -1,0 +1,62 @@
+# Crea el instalador de Mac (.dmg) en los servidores de GitHub (que si son Mac).
+# Asi no necesitas tener una Mac. Es gratis en repositorios publicos.
+name: Crear DMG de Mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version SIN la v (ejemplo: 0.9.2)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VER: ${{ github.event.inputs.version }}
+    steps:
+      - name: Bajar la carpeta publicada de la Release
+        run: |
+          mkdir -p work/pub
+          gh release download "v$VER" -R "${{ github.repository }}" --pattern "fuente-mac.zip" --dir work
+          unzip -q work/fuente-mac.zip -d work/pub
+
+      - name: Crear el .dmg
+        run: |
+          NOMBRE="Servi Stage Caridad"
+          EJE="Servi Stage Caridad"
+          RUTA="$(find work/pub -type f -name "$EJE" | head -1)"
+          if [ -z "$RUTA" ]; then echo "No encontre '$EJE' dentro de fuente-mac.zip"; exit 1; fi
+          PUB="$(dirname "$RUTA")"
+          APP="work/disco/$NOMBRE.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" out
+          cp -R "$PUB"/. "$APP/Contents/MacOS/"
+          chmod +x "$APP/Contents/MacOS/$EJE"
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>$NOMBRE</string>
+            <key>CFBundleDisplayName</key><string>$NOMBRE</string>
+            <key>CFBundleIdentifier</key><string>com.servistage.caridad</string>
+            <key>CFBundleVersion</key><string>$VER</string>
+            <key>CFBundleShortVersionString</key><string>$VER</string>
+            <key>CFBundleExecutable</key><string>$EJE</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          xattr -cr "$APP" || true
+          codesign --force --deep -s - "$APP" || echo "aviso: no se pudo firmar ad-hoc"
+          ln -s /Applications work/disco/Applications
+          hdiutil create -volname "$NOMBRE" -srcfolder work/disco -ov -format UDZO out/ServiStageCaridad-mac-arm64.dmg
+
+      - name: Subir el .dmg a la misma Release
+        run: gh release upload "v$VER" out/ServiStageCaridad-mac-arm64.dmg -R "${{ github.repository }}" --clobber
