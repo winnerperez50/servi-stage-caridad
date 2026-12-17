@@ -1,16 +1,19 @@
-
 name: Crear DMG de Mac
 
+# Antes esto solo se activaba con un "push" a main, y por eso nunca se
+# disparaba solo (tú no haces push a main, publicas una Release). Ahora se
+# activa automaticamente cada vez que PUBLICAS o EDITAS una Release en
+# GitHub, que es lo que tu realmente haces. workflow_dispatch se deja como
+# boton de emergencia, por si alguna vez quieres correrlo tu a mano.
 on:
-  push:
-    branches:
-      - main
+  release:
+    types: [published, edited]
 
   workflow_dispatch:
     inputs:
       version:
-        description: "Version SIN la v (ejemplo: 0.9.2)"
-        required: true
+        description: "Version SIN la v (ejemplo: 0.9.2). Dejalo vacio para usar la ultima Release."
+        required: false
         type: string
 
 permissions:
@@ -27,7 +30,11 @@ jobs:
       - name: Obtener version
         id: version
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
+          if [ -n "${{ github.event.release.tag_name }}" ]; then
+            # Se disparo solo porque publicaste/editaste una Release:
+            # la version es la de esa misma Release, sin tener que adivinar.
+            VER="${{ github.event.release.tag_name }}"
+          elif [ -n "${{ github.event.inputs.version }}" ]; then
             VER="${{ github.event.inputs.version }}"
           else
             VER=$(gh release list \
@@ -35,9 +42,9 @@ jobs:
               --limit 1 \
               --json tagName \
               --jq '.[0].tagName')
-
-            VER="${VER#v}"
           fi
+
+          VER="${VER#v}"
 
           if [ -z "$VER" ]; then
             echo "No se encontro una version publicada."
