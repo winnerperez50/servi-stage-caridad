@@ -1,10 +1,8 @@
 name: Crear DMG de Mac
 
-# Antes esto solo se activaba con un "push" a main, y por eso nunca se
-# disparaba solo (tú no haces push a main, publicas una Release). Ahora se
-# activa automaticamente cada vez que PUBLICAS o EDITAS una Release en
-# GitHub, que es lo que tu realmente haces. workflow_dispatch se deja como
-# boton de emergencia, por si alguna vez quieres correrlo tu a mano.
+# Se activa solo cada vez que PUBLICAS o EDITAS una Release en GitHub.
+# workflow_dispatch se deja como boton de emergencia, por si alguna vez
+# quieres correrlo tu a mano.
 on:
   release:
     types: [published, edited]
@@ -27,18 +25,25 @@ jobs:
       GH_TOKEN: ${{ github.token }}
 
     steps:
+      # El repositorio se baja solo para buscar el icono y el fondo del DMG
+      # (ServiStage.icns, fondo-dmg.png y fondo-dmg@2x.png). Si no estan,
+      # el DMG se crea igual, solo que sin icono / sin fondo.
+      - name: Bajar el repositorio (icono y fondo)
+        uses: actions/checkout@v4
+
       - name: Obtener version
         id: version
+        env:
+          TAG_DE_LA_RELEASE: ${{ github.event.release.tag_name }}
+          VERSION_MANUAL: ${{ github.event.inputs.version }}
         run: |
-          if [ -n "${{ github.event.release.tag_name }}" ]; then
-            # Se disparo solo porque publicaste/editaste una Release:
-            # la version es la de esa misma Release, sin tener que adivinar.
-            VER="${{ github.event.release.tag_name }}"
-          elif [ -n "${{ github.event.inputs.version }}" ]; then
-            VER="${{ github.event.inputs.version }}"
+          if [ -n "$TAG_DE_LA_RELEASE" ]; then
+            VER="$TAG_DE_LA_RELEASE"
+          elif [ -n "$VERSION_MANUAL" ]; then
+            VER="$VERSION_MANUAL"
           else
             VER=$(gh release list \
-              -R "${{ github.repository }}" \
+              -R "$GITHUB_REPOSITORY" \
               --limit 1 \
               --json tagName \
               --jq '.[0].tagName')
@@ -46,8 +51,8 @@ jobs:
 
           VER="${VER#v}"
 
-          if [ -z "$VER" ]; then
-            echo "No se encontro una version publicada."
+          if ! echo "$VER" | grep -Eq '^[0-9]+(\.[0-9]+)*([-+][0-9A-Za-z.]+)?$'; then
+            echo "La version '$VER' no es valida (debe verse como 2.0.3)."
             exit 1
           fi
 
@@ -58,14 +63,33 @@ jobs:
         run: |
           mkdir -p work/pub
 
-          gh release download "v$VER" \
-            -R "${{ github.repository }}" \
-            --pattern "fuente-mac.zip" \
-            --dir work
+          # Si publicas la Release antes de subir fuente-mac.zip, el archivo todavia no
+          # esta. Se reintenta unos minutos en vez de fallar de una vez.
+          for INTENTO in 1 2 3 4 5 6 7 8 9 10; do
+            if gh release download "v$VER" \
+                -R "$GITHUB_REPOSITORY" \
+                --pattern "fuente-mac.zip" \
+                --dir work \
+                --clobber; then
+              break
+            fi
+
+            echo "Intento $INTENTO de 10: fuente-mac.zip todavia no esta en la Release v$VER. Espero 30 segundos..."
+            sleep 30
+          done
+
+          if [ ! -f work/fuente-mac.zip ]; then
+            echo "No se encontro fuente-mac.zip en la Release v$VER."
+            echo "Sube ese archivo a la Release y vuelve a guardarla (Edit > Update release)."
+            exit 1
+          fi
 
           unzip -q work/fuente-mac.zip -d work/pub
 
-      - name: Crear el DMG
+      # ------------------------------------------------------------------
+      # La app de Mac (Servi Stage Caridad.app)
+      # ------------------------------------------------------------------
+      - name: Armar la app
         run: |
           NOMBRE="Servi Stage Caridad"
           EJE="Servi Stage Caridad"
@@ -85,7 +109,6 @@ jobs:
           mkdir -p out
 
           cp -R "$PUB"/. "$APP/Contents/MacOS/"
-
           chmod +x "$APP/Contents/MacOS/$EJE"
 
           cat > "$APP/Contents/Info.plist" <<PLIST
@@ -115,23 +138,231 @@ jobs:
           </plist>
           PLIST
 
+          # Icono de la app (si ServiStage.icns esta en el repositorio).
+          ICONO="$(find . -name 'ServiStage.icns' -not -path './work/*' | head -1)"
+
+          if [ -n "$ICONO" ]; then
+            cp "$ICONO" "$APP/Contents/Resources/ServiStage.icns"
+            plutil -insert CFBundleIconFile -string "ServiStage" "$APP/Contents/Info.plist"
+            echo "Icono agregado: $ICONO"
+            echo "ICONO=$ICONO" >> "$GITHUB_ENV"
+          else
+            echo "Aviso: no encontre ServiStage.icns en el repositorio; se crea sin icono."
+          fi
+
           xattr -cr "$APP" || true
 
           codesign --force --deep -s - "$APP" || \
             echo "Aviso: no se pudo firmar ad-hoc"
 
-          ln -s /Applications work/disco/Applications
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --verify --deep "$APP" || \
+            echo "Aviso: la verificacion de la firma ad-hoc dio un aviso"
 
-          hdiutil create \
-            -volname "$NOMBRE" \
-            -srcfolder work/disco \
-            -ov \
-            -format UDZO \
-            out/ServiStageCaridad-mac-arm64.dmg
+      # ------------------------------------------------------------------
+      # EL INSTALADOR DENTRO DEL DMG  (lo mismo que hace el de Windows)
+      # Doble clic en "Instalar Servi Stage Caridad" y:
+      #   1) si el programa esta abierto, lo cierra (con buenos modales; si no
+      #      cierra, lo fuerza, para que no quede nada escondido usando archivos),
+      #   2) copia la version nueva APARTE y solo despues cambia la vieja por la nueva
+      #      (si algo falla, la app que ya tenia se queda como estaba),
+      #   3) le quita la cuarentena de macOS, la firma y la abre.
+      # Los ajustes y la carpeta de Recursos NO se tocan.
+      # ------------------------------------------------------------------
+      - name: Crear el instalador que va dentro del DMG
+        run: |
+          NOMBRE="Servi Stage Caridad"
+          INSTALADOR="work/disco/Instalar $NOMBRE.app"
+
+          cat > work/instalar.applescript <<'APPLESCRIPT'
+          on run
+          	set instalador to POSIX path of (path to me)
+          	set carpetaDmg to do shell script "dirname " & quoted form of instalador
+
+          	display dialog "Se va a instalar Servi Stage Caridad." & return & return & "Si el programa esta abierto, se cierra solo, se reemplaza por esta version y se vuelve a abrir. Tus ajustes y tus recursos no se tocan." buttons {"Cancelar", "Instalar"} default button "Instalar" with title "Servi Stage Caridad" with icon note
+
+          	try
+          		set elScript to POSIX path of (path to resource "instalar.sh")
+          		do shell script "/bin/bash " & quoted form of elScript & " " & quoted form of carpetaDmg
+          		display dialog "Listo. Servi Stage Caridad quedo instalado y se esta abriendo." & return & "Ya puedes expulsar este disco." buttons {"OK"} default button "OK" giving up after 8 with title "Servi Stage Caridad"
+          	on error mensaje
+          		display dialog "No se pudo instalar: " & mensaje & return & return & "Puedes instalarlo a mano arrastrando Servi Stage Caridad a la carpeta Aplicaciones." buttons {"OK"} default button "OK" with title "Servi Stage Caridad" with icon stop
+          	end try
+          end run
+          APPLESCRIPT
+
+          osacompile -o "$INSTALADOR" work/instalar.applescript
+
+          cat > "$INSTALADOR/Contents/Resources/instalar.sh" <<'INSTALAR'
+          #!/bin/bash
+          # Servi Stage Caridad: instalador de Mac (se ejecuta desde el DMG).
+          # $1 = carpeta donde esta el DMG montado (ahi esta la app nueva).
+          NOMBRE="Servi Stage Caridad"
+          ORIGEN="$1/$NOMBRE.app"
+          LOG="/tmp/ServiStageCaridad-instalador-mac.log"
+
+          {
+            echo "== Instalando Servi Stage Caridad =="
+            date
+
+            if [ ! -d "$ORIGEN" ]; then
+              echo "No encontre la app en $1"
+              exit 2
+            fi
+
+            # Se instala en Aplicaciones; si no hay permiso, en Aplicaciones del usuario.
+            if [ -w /Applications ]; then
+              DESTINO_DIR="/Applications"
+            else
+              mkdir -p "$HOME/Applications"
+              DESTINO_DIR="$HOME/Applications"
+            fi
+            DESTINO="$DESTINO_DIR/$NOMBRE.app"
+
+            # 1) Cerrar el programa si esta abierto (primero amable, luego a la fuerza).
+            if pgrep -f "/Contents/MacOS/$NOMBRE" > /dev/null; then
+              echo "El programa esta abierto: se le pide que cierre"
+              osascript -e "tell application \"$NOMBRE\" to quit" 2>/dev/null
+
+              ESPERA=0
+              while pgrep -f "/Contents/MacOS/$NOMBRE" > /dev/null; do
+                sleep 0.5
+                ESPERA=$((ESPERA + 1))
+
+                if [ "$ESPERA" -eq 20 ]; then
+                  echo "No cerro solo: se le pide de nuevo"
+                  pkill -TERM -f "/Contents/MacOS/$NOMBRE"
+                fi
+
+                if [ "$ESPERA" -ge 26 ]; then
+                  echo "Forzando el cierre"
+                  pkill -KILL -f "/Contents/MacOS/$NOMBRE"
+                  break
+                fi
+              done
+              sleep 1
+            fi
+
+            # 2) Copiar la version nueva aparte y recien despues cambiarla por la vieja.
+            NUEVA="$DESTINO.nueva"
+            VIEJA="$DESTINO.vieja"
+            rm -rf "$NUEVA" "$VIEJA"
+
+            echo "Copiando la version nueva a $DESTINO_DIR"
+            if ! cp -R "$ORIGEN" "$NUEVA"; then
+              echo "No se pudo copiar la version nueva: se deja la que ya estaba"
+              rm -rf "$NUEVA"
+              exit 3
+            fi
+
+            # 3) Quitar la cuarentena y firmar.
+            xattr -cr "$NUEVA" 2>/dev/null
+            codesign --force --deep -s - "$NUEVA" 2>/dev/null
+
+            if [ -d "$DESTINO" ]; then
+              if mv "$DESTINO" "$VIEJA" && mv "$NUEVA" "$DESTINO"; then
+                rm -rf "$VIEJA"
+              else
+                echo "No se pudo reemplazar: se restaura la version anterior"
+                if [ ! -d "$DESTINO" ] && [ -d "$VIEJA" ]; then
+                  mv "$VIEJA" "$DESTINO"
+                fi
+                rm -rf "$NUEVA"
+                exit 4
+              fi
+            else
+              mv "$NUEVA" "$DESTINO" || exit 5
+            fi
+
+            echo "Abriendo la version instalada"
+            open "$DESTINO"
+            echo "Listo."
+          } >> "$LOG" 2>&1
+          INSTALAR
+
+          chmod +x "$INSTALADOR/Contents/Resources/instalar.sh"
+
+          # Mismo icono que la app, si esta disponible.
+          if [ -n "$ICONO" ]; then
+            cp "$ICONO" "$INSTALADOR/Contents/Resources/applet.icns"
+          fi
+
+          xattr -cr "$INSTALADOR" || true
+          codesign --force --deep -s - "$INSTALADOR" || \
+            echo "Aviso: no se pudo firmar ad-hoc el instalador"
+
+          # Revision rapida: el script del instalador no debe tener errores de sintaxis.
+          bash -n "$INSTALADOR/Contents/Resources/instalar.sh"
+
+      # ------------------------------------------------------------------
+      # El DMG: ventana con fondo, el instalador arriba y, abajo, la opcion
+      # de arrastrar la app a Aplicaciones. Si create-dmg falla (necesita la
+      # interfaz de Finder y a veces el servidor no la tiene lista), se arma
+      # el DMG sencillo para que la Release no se quede sin archivo.
+      # ------------------------------------------------------------------
+      - name: Crear el DMG
+        run: |
+          NOMBRE="Servi Stage Caridad"
+          SALIDA="out/ServiStageCaridad-mac-arm64.dmg"
+          rm -f "$SALIDA"
+
+          FONDO="$(find . -name 'fondo-dmg.png' -not -path './work/*' | head -1)"
+          FONDO2X="$(find . -name 'fondo-dmg@2x.png' -not -path './work/*' | head -1)"
+
+          ARG_FONDO=()
+          if [ -n "$FONDO" ] && [ -n "$FONDO2X" ]; then
+            # Un solo archivo con la version normal y la retina, para que se vea nitido.
+            if tiffutil -cathidpicheck "$FONDO" "$FONDO2X" -out work/fondo.tiff; then
+              ARG_FONDO=(--background work/fondo.tiff)
+            else
+              ARG_FONDO=(--background "$FONDO")
+            fi
+          else
+            echo "Aviso: no encontre fondo-dmg.png / fondo-dmg@2x.png; el DMG queda sin fondo."
+          fi
+
+          ARG_ICONO=()
+          if [ -n "$ICONO" ]; then
+            ARG_ICONO=(--volicon "$ICONO")
+          fi
+
+          brew install create-dmg
+
+          if create-dmg \
+              --volname "$NOMBRE" \
+              "${ARG_ICONO[@]}" \
+              "${ARG_FONDO[@]}" \
+              --window-pos 200 120 \
+              --window-size 600 440 \
+              --icon-size 96 \
+              --text-size 13 \
+              --icon "Instalar $NOMBRE.app" 300 150 \
+              --icon "$NOMBRE.app" 180 375 \
+              --app-drop-link 420 375 \
+              --hide-extension "Instalar $NOMBRE.app" \
+              --hide-extension "$NOMBRE.app" \
+              "$SALIDA" \
+              work/disco; then
+            echo "DMG creado con ventana de instalacion."
+          else
+            echo "Aviso: create-dmg fallo. Se arma el DMG sencillo."
+            rm -f "$SALIDA"
+            ln -sfn /Applications work/disco/Applications
+
+            hdiutil create \
+              -volname "$NOMBRE" \
+              -srcfolder work/disco \
+              -ov \
+              -format UDZO \
+              "$SALIDA"
+          fi
+
+          # Revisa que el .dmg no este danado antes de subirlo.
+          hdiutil verify "$SALIDA"
 
       - name: Subir el DMG a la misma Release
         run: |
           gh release upload "v$VER" \
             out/ServiStageCaridad-mac-arm64.dmg \
-            -R "${{ github.repository }}" \
+            -R "$GITHUB_REPOSITORY" \
             --clobber
